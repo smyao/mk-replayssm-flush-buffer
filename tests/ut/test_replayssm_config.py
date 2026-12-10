@@ -42,15 +42,24 @@ def test_deferred_flush_rejects_incompatible_base_mode(enabled, model_type):
         ReplaySSMConfig(defer_flush=True).validate(config)
 
 
-@pytest.mark.parametrize("connector", ["MooncakeConnectorV2", "MooncakePullConnector", "MultiConnector"])
-def test_deferred_flush_rejects_transfer_before_export_can_observe_stale_state(connector):
+@pytest.mark.parametrize(
+    "transfer",
+    [
+        NS(kv_connector="MooncakeConnectorV2", kv_connector_extra_config={"use_layerwise": True}),
+        NS(kv_connector="MooncakePushConnector"),
+        NS(kv_connector="MultiConnector"),
+        NS(kv_connector="AscendStoreConnector"),
+        NS(kv_connector="MooncakePullConnector", kv_connector_module_path="custom.connector"),
+    ],
+)
+def test_deferred_flush_requires_request_level_mooncake_pull(transfer):
     config = NS(
         cache_config=NS(use_replayssm=True, mamba_ssm_cache_dtype="float32"),
         speculative_config=NS(num_speculative_tokens=7),
         model_config=NS(hf_text_config=NS(model_type="qwen3_5_text")),
-        kv_transfer_config=NS(kv_connector=connector),
+        kv_transfer_config=transfer,
     )
-    with pytest.raises(ValueError, match="does not support KV transfer"):
+    with pytest.raises(ValueError, match="requires MooncakePullConnector"):
         ReplaySSMConfig(defer_flush=True).validate(config)
 
 

@@ -30,6 +30,7 @@ def test_bulk_copy_reads_state_after_pre_forward(monkeypatch, sync_load):
     state.__dict__.update(
         _align_mode=True,
         _pending_bulk_copy=None,
+        _gdn_replay_precopy=None,
         _mamba_state_idx_gpu=None,
         _mamba_src_col_gpu=None,
         _mamba_src_off_gpu=None,

@@ -37,12 +37,14 @@ Each record contains correction `u`, effective key `k_hat`, and scalar decay
 ### Kernel launch
 
 The flat grid has `ceil(V / BV) * L * head_groups * B` programs.
+This remains the default when compact flush metadata is omitted.
 
 Ordinary state commit processes one head per program. The Ascend 950 grouped path
 handles two adjacent heads when `K=V=128` and `HV` is even and at least two. Unlike
 the KDA selection policy, this GDN selection is not restricted to FP32 checkpoints
 or `HV=32/64`. The ordinary non-950 path uses a runtime reverse loop; the 950 path
 can statically unroll the window.
+The grouped 950 path uses a runtime loop over the actual recovery length.
 
 State value tiles are limited by the reported UB capacity. The budget uses two
 matrix buffers without align and six with align, FP32 element size, key tile
@@ -56,6 +58,22 @@ For `Q=8` and `C=14`, a retained prefix of 6 plus 8 newly accepted tokens is
 reconstructed from all 14 records; a boundary after one new token uses length
 `6 + 1 = 7`. The caller publishes pending counts after all layer commits finish.
 
+Deferred callers can supply `flush_request_indices` and `flush_request_counts`.
+The planner compacts positive-flush request IDs separately within each group of
+128 rows, using the existing planner launch. Commit launches at most the reported
+number of vector cores per group. Each worker reads its group's device count and
+loops over the corresponding request/layer/head/value-tile jobs. Empty groups
+only execute this entry check; they do not launch a program for every potential
+state tile. This needs no host count transfer, extra compaction launch, or
+per-step reset. The grid and tensor addresses remain fixed during graph replay.
+Tile helpers guard invalid rows without exiting the worker's remaining jobs.
+
+This reduces empty-program scheduling but retains one commit kernel launch.
+For dense flushes it introduces a worker loop and compact-index reads; NPU
+profiling is required to establish the latency tradeoff. The vector-core count
+must be initialized before capture. Contents of counts and IDs do not specialize
+the kernel; compact mode, worker count, layout, and geometry do.
+
 ## Parameters
 
 `B` is the batch size, `P` the page count, `Q` the query window capacity, `C`
@@ -66,20 +84,29 @@ layer count. The wrapper returns `None` after scheduling the in-place update.
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | `state` | Input/Output | Reference checkpoint view. The kernel updates the destination checkpoints addressed by the table | BF16 or FP32 | Paged `[P, HV, V, K]` |
-| `replay` | Input | Reference replay view for the bound layers | FP32 | Paged `[P, HV, C, V + K + 1]` |
-| `state_commit_cache_address_stride_table` | Input | Checkpoint and replay base addresses and page strides per layer | INT64 | Contiguous `[2, 2, L]` |
+| `replay` | Input | Packed records, or correction/decay records when keys are separate | FP32 | Paged `[P, HV, C, V + K + 1]` or `[P, HV, C, V + 1]` |
+| `replay_keys` | Input | Optional shared normalized keys; default `None` preserves packed layout | FP32 | Paged `[P, HK, C, K]` |
+| `state_commit_cache_address_stride_table` | Input | Checkpoint, records, and optionally shared-key base addresses and page strides per layer | INT64 | Contiguous `[2, 2, L]`, or `[3, 2, L]` with split keys |
 | `state_indices` | Input | Source page IDs | INT32 or INT64 | Strided `[B]` |
 | `commit_lens`, `final_state_indices` | Input | Cumulative recovery length and final page per row; zero length skips the row | INT32 | Contiguous plan vectors |
 | `boundary_state_indices`, `boundary_recovery_lens` | Input | Boundary page and its recovery length measured from the source checkpoint | INT32 | Contiguous plan vectors |
 | `spec_query_len` | Attribute | Query window capacity `Q` | Python int | Positive scalar |
 | `replay_capacity` | Attribute | Cumulative record capacity `C >= Q`; default `None` uses `Q` | Python int or `None` | Scalar / N/A |
 | `align_mode` | Attribute | Enables boundary checkpoint recovery | Python bool | Scalar |
+| `flush_request_indices` | Input | Optional compact original row IDs within 128-row groups; unused entries are not read | INT32 or INT64 | Contiguous `[B]` |
+| `flush_request_counts` | Input | Number of compact rows in each group; supplied together with indices | INT32 or INT64 | Contiguous `[ceil(B / 128)]` |
 
 ## Constraints
 
 - All input tensors and bound layers share a device. The caller supplies
   matching cache shapes, corresponding dtypes, and state/replay inner
   strides across layers. Each layer may have its own page strides.
+  Split key views require `HV % HK == 0`; recovery maps value head `h` to
+  key head `h // (HV / HK)` and reads decay at offset `V` in its value record.
+- Compact metadata must come from the matching prepared plan, with counts within
+  each group's actual row count, unique in-range row IDs, and positive recovery
+  lengths. The caller keeps it stable until commit finishes. No host validation
+  of device count contents is performed.
 - Provide a prepared plan with in-range page IDs and prefix lengths within
   `C`, with boundary lengths no greater than the final recovery length. A nonpositive source page ID skips the row. The caller handles empty
   batches and prevents conflicts between requests accessing the same pages.
@@ -90,7 +117,8 @@ layer count. The wrapper returns `None` after scheduling the in-place update.
 ### Gather before prefill
 
 `gather_gdn_pending_state(checkpoints, state_indices, has_initial_state, *,
-replay_state, pending_lens, spec_query_len, replay_capacity, output_dtype=None)`
+replay_state, pending_lens, spec_query_len, replay_capacity, output_dtype=None,
+replay_keys=None)`
 returns a contiguous `[rows, HV, V, K]` tensor in one kernel launch. It reads the
 selected FP32 checkpoints and reconstructs their accepted prefixes directly
 into the gathered output. Checkpoints, replay records, and pending headers are
@@ -126,7 +154,8 @@ kernel. Graph capture allocates the gathered output in the graph's memory pool.
 ### Materialization for ordinary decode fallback
 
 `materialize_gdn_pending_state(checkpoints, replay_state, pending_lens,
-state_indices, *, spec_query_len, replay_capacity, has_initial_state=None)`
+state_indices, *, spec_query_len, replay_capacity, has_initial_state=None,
+replay_keys=None)`
 remains available for execution paths requiring in-place FP32 checkpoints.
 Positive page indices must be
 unique and in range. The counts are page-indexed; `has_initial_state`, when
@@ -141,6 +170,9 @@ clears headers after an independent checkpoint writer. Optional integer
 `valid_offsets` restricts clearing to rows with positive checkpoint-export
 offsets. Header and index tensors may be strided. These wrappers do not change
 record contents; their caller owns checkpoint-write ordering and page ownership.
+Both gather and materialize accept the same optional split key view as commit.
+They preserve the packed path when it is omitted and never modify either replay
+view. Split storage does not change the FP32 reconstruction order.
 
 ## Origin and Differences
 
@@ -180,6 +212,15 @@ Padding and cache regions expected to stay unchanged use exact checks.
 The checker records per-comparison metrics as `accuracy/<label>` JUnit properties.
 
 ### Coverage
+
+The [split-key and compact-flush suite](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_split_keys_npu.py)
+adds eager/graph tests for real `HK/HV=8/24, K=V=128` and ragged shapes. It checks
+multiple accumulation rounds, 14-record flushes, shared key/head/page padding,
+FP32/BF16 gather, materialization masks, two bound layers, cumulative boundary
+recovery, and 130 rows spanning two compact groups. Replaying group counts
+`[0,0]`, `[1,0]`, `[0,1]`, and `[1,1]` must leave poisoned inactive metadata
+unread and inactive pages unchanged. These changes have no recorded NPU
+accuracy or performance result yet; the historical results below predate them.
 
 | Test function | Cases | Verification performed |
 | --- | ---: | --- |

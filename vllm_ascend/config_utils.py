@@ -12,10 +12,21 @@ from typing_extensions import dataclass_transform
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
+    from vllm.config import KVTransferConfig
 else:
     DataclassInstance = Any
 
 ConfigT = TypeVar("ConfigT", bound=DataclassInstance)
+
+
+def uses_mooncake_pull(transfer: "KVTransferConfig") -> bool:
+    """Whether the registered connector uses Mooncake's request-level pull protocol."""
+    if getattr(transfer, "kv_connector_module_path", None) is not None:
+        return False
+    connector = getattr(transfer, "kv_connector", None)
+    if connector == "MooncakeConnectorV2":
+        return not getattr(transfer, "kv_connector_extra_config", {}).get("use_layerwise", False)
+    return connector == "MooncakePullConnector"
 
 
 @overload

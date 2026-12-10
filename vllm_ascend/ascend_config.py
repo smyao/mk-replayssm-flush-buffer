@@ -31,7 +31,7 @@ from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 
-from vllm_ascend.config_utils import config
+from vllm_ascend.config_utils import config, uses_mooncake_pull
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
@@ -99,10 +99,13 @@ class ReplaySSMConfig:
             raise ValueError("replayssm_config.defer_flush requires --use-replayssm with a supported GDN model")
         if spec is None or (spec.num_speculative_tokens or 0) < 1:
             raise ValueError("replayssm_config.defer_flush requires at least one speculative token")
-        if getattr(vllm_config, "kv_transfer_config", None) is not None:
+        transfer = getattr(vllm_config, "kv_transfer_config", None)
+        # Pull publishes the completed prefill state page. Layerwise push can
+        # expose a page before its accepted state and replay header are ready.
+        if transfer is not None and not uses_mooncake_pull(transfer):
             raise ValueError(
-                "replayssm_config.defer_flush does not support KV transfer: "
-                "connector publication can precede accepted-state materialization"
+                "replayssm_config.defer_flush KV transfer requires MooncakePullConnector "
+                "or MooncakeConnectorV2 in pull mode (use_layerwise=false)"
             )
         ssm_dtype = cache.mamba_ssm_cache_dtype
         if ssm_dtype == "auto":

@@ -171,6 +171,16 @@ class MooncakeTransferAddressMixin:
                     f"Mooncake Mamba cache metadata count mismatch for layer {self.layer_names[local_layer_index]!r}"
                 )
 
+            # Deferred GDN packs a header, value-head records and key-head records
+            # into its flat third component. Its TP shards cannot be concatenated.
+            if (
+                (self.tp_size != remote_tp_size or local_size != remote_size)
+                and len(local_shapes) == 3
+                and spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN
+                and (len(local_shapes[2]) == 1 or len(remote_shapes[2]) == 1)
+            ):
+                raise ValueError("Mooncake deferred GDN replay requires matching P/D tensor parallel sizes")
+
             for cache_index, (local_base_addr, remote_base_addr) in enumerate(zip(local_base_addrs, remote_base_addrs)):
                 local_block_stride = self.block_strides[local_layer_index][cache_index]
                 remote_block_stride = remote_metadata.block_strides[remote_layer_index][cache_index]
@@ -188,7 +198,7 @@ class MooncakeTransferAddressMixin:
                         )
                     address_slices = [(0, 0, local_block_len)]
                 elif local_size == remote_size:
-                    if remote_rank != local_rank or local_block_len != remote_block_len:
+                    if remote_rank != local_rank or local_shape != remote_shape or local_block_len != remote_block_len:
                         raise ValueError(
                             f"Mooncake Mamba equal-TP metadata mismatch for layer "
                             f"{self.layer_names[local_layer_index]!r}, cache {cache_index}"

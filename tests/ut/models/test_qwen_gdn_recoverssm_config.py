@@ -134,8 +134,12 @@ def test_speculative_methods_share_recoverssm_validation():
 @pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
 @pytest.mark.parametrize("method", ["mtp", "dspark", "eagle3"])
 @pytest.mark.parametrize("prefix_caching", [False, True])
-def test_pd_configuration_preserves_the_same_state_layout(connector, role, method, prefix_caching):
+@pytest.mark.parametrize("defer_flush", [False, True])
+def test_pd_configuration_preserves_the_same_state_layout(connector, role, method, prefix_caching, defer_flush):
     config = make_config()
+    config.additional_config = {"replayssm_config": {"defer_flush": defer_flush}}
+    if defer_flush:
+        config.cache_config.mamba_ssm_cache_dtype = "float32"
     config.cache_config.enable_prefix_caching = prefix_caching
     config.cache_config.mamba_cache_mode = "align" if prefix_caching else "none"
     config.speculative_config.method = method
@@ -144,13 +148,11 @@ def test_pd_configuration_preserves_the_same_state_layout(connector, role, metho
     helpers["validate_qwen_gdn_recoverssm"](config)
 
     original = base_shapes(config)
-    assert helpers["gdn_mamba_state_shape_from_config"](config) == (
-        *original,
-        (8, 5, 257),
-    )
+    record_shape = helpers["gdn_replay_layout_from_config"](config).storage_shape if defer_flush else (8, 5, 257)
+    assert helpers["gdn_mamba_state_shape_from_config"](config) == (*original, record_shape)
     assert helpers["gdn_mamba_state_dtype_from_config"](config) == (
         torch.bfloat16,
-        torch.bfloat16,
+        torch.float32 if defer_flush else torch.bfloat16,
         torch.float32,
     )
 
@@ -342,25 +344,26 @@ def test_unsupported_architecture_keeps_base_descriptors():
     assert helpers["gdn_mamba_state_dtype_from_config"](config) == (torch.bfloat16, torch.bfloat16)
 
 
-def test_deferred_qwen27b_descriptor_and_opt_out():
+@pytest.mark.parametrize("num_value_heads,storage_elements", [(32, 43272), (48, 57736)], ids=["qwen35b", "qwen27b"])
+def test_deferred_qwen_descriptor_and_opt_out(num_value_heads, storage_elements):
     from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
 
     config = make_config()
     config.parallel_config.tensor_parallel_size = 2
     config.speculative_config.num_speculative_tokens = 7
-    config.model_config.hf_text_config.linear_num_value_heads = 48
+    config.model_config.hf_text_config.linear_num_value_heads = num_value_heads
     config.model_config.hf_text_config.mamba_ssm_dtype = "float32"
     config.additional_config = {"replayssm_config": {"defer_flush": True}}
     helpers["validate_qwen_gdn_recoverssm"](config)
     assert helpers["use_gdn_deferred_flush"](config)
-    assert helpers["gdn_mamba_state_shape_from_config"](config) == (*base_shapes(config), (86408,))
+    assert helpers["gdn_mamba_state_shape_from_config"](config) == (*base_shapes(config), (storage_elements,))
     assert helpers["gdn_mamba_state_dtype_from_config"](config) == (torch.bfloat16, torch.float32, torch.float32)
     layer = NS(
         vllm_config=config,
         use_gdn_recoverssm=True,
         tp_size=2,
         num_k_heads=16,
-        num_v_heads=48,
+        num_v_heads=num_value_heads,
         head_k_dim=128,
         head_v_dim=128,
         conv_kernel_size=4,
@@ -371,7 +374,21 @@ def test_deferred_qwen27b_descriptor_and_opt_out():
 
     config.additional_config["replayssm_config"]["defer_flush"] = False
     assert not helpers["use_gdn_deferred_flush"](config)
-    assert helpers["gdn_mamba_state_shape_from_config"](config) == (*base_shapes(config), (24, 8, 257))
+    assert helpers["gdn_mamba_state_shape_from_config"](config) == (
+        *base_shapes(config),
+        (num_value_heads // 2, 8, 257),
+    )
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4, 8, 16])
+def test_deferred_layout_shards_key_heads_independently_of_value_heads(tp):
+    config = make_config()
+    config.parallel_config.tensor_parallel_size = tp
+    layout = helpers["gdn_replay_layout_from_config"](config)
+    assert layout.num_key_heads == 16 // tp
+    assert layout.num_value_heads == 32 // tp
+    assert layout.record_width == 129
+    assert layout.key_dim == 128
 
 
 @pytest.mark.parametrize("ssm_dtype,hf_dtype", [("bfloat16", "float32"), ("auto", "bfloat16"), ("auto", None)])

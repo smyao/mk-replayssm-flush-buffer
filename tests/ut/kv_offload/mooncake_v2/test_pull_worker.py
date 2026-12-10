@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import math
 import queue
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -29,6 +30,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     SizedDict,
     group_concurrent_contiguous,
 )
+from vllm_ascend.models.gdn_replay_layout import GDNReplayLayout
 
 from .helpers import (
     make_circular_spec,
@@ -1149,6 +1151,55 @@ def test_mamba_equal_tp_address_generation_transfers_each_cache(
     assert src == expected_src
     assert dst == expected_dst
     assert lengths == block_lens
+
+
+@pytest.mark.parametrize("mismatch", [None, "shape", "tp"])
+def test_deferred_gdn_pull_transfers_complete_matching_pages(mismatch: str | None) -> None:
+    layout = GDNReplayLayout(num_value_heads=2, num_speculative_tokens=2, value_dim=4, key_dim=4, num_key_heads=1)
+    shapes = [(5, 16), (2, 4, 4), layout.storage_shape]
+    dtypes = (torch.bfloat16, torch.float32, torch.float32)
+    spec = replace(
+        make_mamba_spec(), shapes=tuple(shapes), dtypes=dtypes, mamba_type=MambaAttentionBackendEnum.GDN_ATTN
+    )
+    lengths = [math.prod(shape) * torch.empty((), dtype=dtype).element_size() for shape, dtype in zip(shapes, dtypes)]
+    strides = [length + 64 for length in lengths]
+    remote_strides = [length + 128 for length in lengths]
+    local_bases, remote_bases = [1000, 2000, 3000], [5000, 6000, 7000]
+    thread = make_thread(
+        tp_size=2,
+        kv_cache_specs=[spec],
+        kv_caches_base_addr=[local_bases],
+        block_shapes=[shapes],
+        block_strides=[strides],
+        block_lens=[lengths],
+        engine=MagicMock(),
+    )
+    remote_shapes = shapes.copy()
+    if mismatch == "shape":
+        # A packed and a head-major component with the same byte length.
+        remote_shapes[2] = (2, 1, layout.storage_elements // 2)
+    remote_tp = 1 if mismatch == "tp" else 2
+    remote = make_pp_metadata(
+        block_shapes=[remote_shapes],
+        block_strides=[remote_strides],
+        block_lens=[lengths],
+        tp_base_addrs={rank: [remote_bases] for rank in range(remote_tp)},
+    )
+    entries = {0: {(0, 0): [("request", [1], [2])]}}
+    if mismatch:
+        message = "equal-TP metadata mismatch" if mismatch == "shape" else "matching P/D tensor parallel sizes"
+        with pytest.raises(ValueError, match=message):
+            thread._execute_tp_transfer_bucket(0, 0, 0, 1, remote_tp, 1, remote, entries)
+        thread.engine.batch_transfer_sync_read.assert_not_called()
+    else:
+        thread.engine.batch_transfer_sync_read.return_value = 0
+        thread._execute_tp_transfer_bucket(0, 0, 0, 1, remote_tp, 1, remote, entries)
+        thread.engine.batch_transfer_sync_read.assert_called_once_with(
+            "10.0.0.1:9000",
+            [base + stride for base, stride in zip(local_bases, strides)],
+            [base + 2 * stride for base, stride in zip(remote_bases, remote_strides)],
+            lengths,
+        )
 
 
 def test_recoverssm_pcp8_producer_reassembles_all_cache_contents_on_tp1_consumer() -> None:

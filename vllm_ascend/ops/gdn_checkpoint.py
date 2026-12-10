@@ -115,7 +115,7 @@ def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initi
             # Internal prefix checkpoints are complete states. Recycled pages
             # can still contain an earlier request's pending record count;
             # clear only the destinations the exporter actually wrote.
-            pending_lens, _ = replay_layout.unpack(layer.kv_cache[2])
+            pending_lens, _, _ = replay_layout.unpack(layer.kv_cache[2])
             reset_gdn_pending_state(
                 pending_lens,
                 checkpoint.state_indices,

@@ -94,6 +94,21 @@ ordinary target input step. The next verify restores any pending accepted
 records before evaluating new candidates. Checkpoint boundaries and state
 handoffs may require earlier materialization.
 
+Each deferred page stores a 32-byte header, FP32 correction/decay records
+per value head, and FP32 keys per key head. Value heads in the same GQA
+group share the stored key. Both head regions use 32-byte alignment and
+remain inside the existing third cache component. Page sizing includes both
+regions and their alignment; records are still reserved per cache page,
+including pages whose pending count is zero.
+
+During MRv2 align pre-copy, the existing copy launch transfers the pending
+count and only the first `P` accepted records and keys from the source page,
+where `P` is its pending count. Unused record capacity is not copied on this
+path. Generic full-page copy-on-write operations still copy the complete
+third component. The commit planner also builds a compact list of requests
+that need a flush in reusable device buffers; the persistent commit kernel
+processes those requests without reading their count back to the host.
+
 In mixed prefill/decode batches, prefill restores pending records while
 gathering its initial state, then clears the pending count while writing its
 final checkpoint. These operations share the existing gather/scatter launches,
@@ -101,9 +116,12 @@ avoiding separate restoration and reset launches for each prefill layer.
 Fresh prefill rows ignore old record contents on recycled pages. Exported
 internal prefix checkpoints still reset their own destination-page counts.
 
-Deferred flush currently rejects KV transfer configurations. Connectors can
-publish a layer before acceptance and materialization complete; the existing
-per-round ReplaySSM path remains available for those deployments.
+For prefill/decode disaggregation, enable `defer_flush` on both instances and
+use `MooncakePullConnector` or `MooncakeConnectorV2` in its default pull mode.
+After prefill completes, Decode pulls the convolution state, FP32 SSM checkpoint,
+and replay page together. Both instances must use the same TP size and
+speculative window so their pages have the same layout. See the
+[Qwen GDN RecoverSSM deployment settings](../feature_guide/speculative_decoding.md#experimental-qwen-gdn-recoverssm).
 
 Convolution history is updated after every round. The policy preserves FP32
 records and uses the existing paged cache allocation; it does not allocate

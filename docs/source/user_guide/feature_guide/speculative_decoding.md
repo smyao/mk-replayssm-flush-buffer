@@ -1019,6 +1019,13 @@ Enable `--use-replayssm` on both roles and match the model weights, TP size,
 speculative method, draft checkpoint where applicable, speculative window,
 state dtypes, convolution layout, and prefix-caching configuration.
 
+To defer SSM checkpoint writes across decode rounds, set
+`--mamba-ssm-cache-dtype float32` and
+`--additional-config '{"replayssm_config":{"defer_flush":true}}'` on both
+roles. Send the prefill request with `max_tokens=1` and forward its returned
+`kv_transfer_params` to Decode. Decode pulls the completed prefill checkpoint
+and replay page before continuing generation.
+
 For example, use these settings for a same-host TP4 + TP4 deployment with
 Qwen3.6-35B-A3B, MTP with four speculative tokens, and prefix caching:
 

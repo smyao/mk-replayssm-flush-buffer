@@ -14,7 +14,7 @@ from vllm_ascend.models.gdn_replay_layout import GDNReplayLayout
 
 def make_layer(*, deferred=True, page_gap=0, checkpoint_dtype=torch.float32):
     pages, hk, hv, dk, dv, query_len, history = 5, 2, 6, 4, 4, 8, 4
-    layout = GDNReplayLayout(hv, query_len - 1, dv, dk) if deferred else None
+    layout = GDNReplayLayout(hv, query_len - 1, dv, dk, hk) if deferred else None
     if layout is not None:
         storage = torch.zeros(pages, layout.storage_elements + page_gap)
         replay = storage[:, : layout.storage_elements]
@@ -36,8 +36,10 @@ def make_layer(*, deferred=True, page_gap=0, checkpoint_dtype=torch.float32):
 def create_context(monkeypatch):
     monkeypatch.setattr(gdn_context, "is_conv_state_dim_first", lambda: True)
 
-    def create(*layers, query_len=8):
-        return gdn_context.GDNRecoverSSMCommitContext.create(layers, spec_query_len=query_len, max_num_reqs=3)
+    def create(*layers, query_len=8, max_num_reqs=3):
+        return gdn_context.GDNRecoverSSMCommitContext.create(
+            layers, spec_query_len=query_len, max_num_reqs=max_num_reqs
+        )
 
     return create
 
@@ -61,21 +63,29 @@ def request_tensors():
 def test_binding_preserves_page_local_counters_and_physical_strides(create_context):
     layers = [make_layer(page_gap=gap) for gap in (8, 16)]
     for layer in layers:
-        pending, _ = layer._gdn_replay_layout.unpack(layer.kv_cache[2])
+        pending, _, _ = layer._gdn_replay_layout.unpack(layer.kv_cache[2])
         pending[2] = 3
     context = create_context(*layers)
 
     assert context.defer_flush
+    address_table = context._state_commit_cache_address_stride_table
+    assert address_table.shape == (3, 2, len(layers))
     for index, (layer, cache) in enumerate(zip(layers, context.layer_caches)):
         assert cache.pending_lens[2] == 3
         assert cache.pending_lens.data_ptr() == layer.kv_cache[2].data_ptr()
         assert cache.replay.data_ptr() == layer.kv_cache[2].data_ptr() + 32
         assert cache.replay_block_stride == layer.kv_cache[2].stride(0)
+        assert cache.replay_keys.data_ptr() == (
+            layer.kv_cache[2].data_ptr() + layer._gdn_replay_layout.keys_offset_elements * 4
+        )
+        assert cache.replay_keys.stride(0) == layer.kv_cache[2].stride(0)
+        for kind, view in enumerate((cache.checkpoint, cache.replay, cache.replay_keys)):
+            assert address_table[kind, :, index].tolist() == [view.data_ptr(), view.stride(0)]
         assert context._pending_cache_address_stride_table[:, index].tolist() == [
             cache.pending_lens.data_ptr(),
             cache.pending_lens.stride(0),
         ]
-    assert context.commit_plan.commit_lens.untyped_storage().nbytes() == 9 * 3 * 4
+    assert context.commit_plan.commit_lens.untyped_storage().nbytes() == 11 * 3 * 4
 
 
 @pytest.mark.parametrize("align_mode", [False, True])
@@ -112,10 +122,19 @@ def test_deferred_commits_cumulative_ssm_before_publishing_current_round_conv(
     assert prepared.kwargs["next_pending_lens"] is plan.next_pending_lens
     assert prepared.kwargs["state_boundary_recovery_lens"] is plan.state_boundary_recovery_lens
     assert prepared.kwargs["flush_threshold"] == 7
+    assert prepared.kwargs["flush_request_indices"] is plan.flush_request_indices
+    assert prepared.kwargs["flush_request_counts"] is plan.flush_request_counts
     committed = launches.gdn_recoverssm_commit.call_args
     assert committed.args[4] is plan.flush_lens
     assert committed.args[7] is plan.state_boundary_recovery_lens
-    assert committed.kwargs == {"spec_query_len": 8, "align_mode": align_mode, "replay_capacity": 14}
+    assert committed.kwargs["spec_query_len"] == 8
+    assert committed.kwargs["align_mode"] is align_mode
+    assert committed.kwargs["replay_capacity"] == 14
+    assert committed.kwargs["replay_keys"] is context.layer_caches[0].replay_keys
+    assert committed.kwargs["flush_request_indices"].shape == (2,)
+    assert committed.kwargs["flush_request_indices"].data_ptr() == plan.flush_request_indices.data_ptr()
+    assert committed.kwargs["flush_request_counts"].shape == (1,)
+    assert committed.kwargs["flush_request_counts"].data_ptr() == plan.flush_request_counts.data_ptr()
     compacted = launches.compact_conv_state.call_args
     assert compacted.args[6] is plan.commit_lens
     assert compacted.args[9] is plan.boundary_recovery_lens
@@ -137,6 +156,10 @@ def test_immediate_mode_retains_original_plan_and_kernel_contract(create_context
     assert not context.defer_flush
     assert context.commit_plan.commit_lens.untyped_storage().nbytes() == 6 * 3 * 4
     assert context.commit_plan.flush_lens is None
+    assert context.commit_plan.flush_request_indices is None
+    assert context.commit_plan.flush_request_counts is None
+    assert context.layer_caches[0].replay_keys is None
+    assert context._state_commit_cache_address_stride_table.shape == (2, 2, 1)
     assert context._pending_cache_address_stride_table is None
     expected = ["prepare_commit_plan", "gdn_recoverssm_commit"]
     if commit_conv:
@@ -147,6 +170,27 @@ def test_immediate_mode_retains_original_plan_and_kernel_contract(create_context
     assert committed.args[4] is context.commit_plan.commit_lens
     assert committed.args[7] is context.commit_plan.boundary_recovery_lens
     assert committed.kwargs == {"spec_query_len": 8, "align_mode": False}
+
+
+@pytest.mark.parametrize("batch", [1, 128, 129])
+def test_deferred_commit_uses_active_request_and_group_views(create_context, launches, monkeypatch, batch):
+    context = create_context(make_layer(), max_num_reqs=260)
+    accepted = torch.zeros(batch, dtype=torch.int32)
+    indices = torch.zeros(batch, dtype=torch.int32)
+    starts = torch.arange(batch + 1, dtype=torch.int32) * 8
+    plan = context.commit_plan
+    monkeypatch.setattr(torch, "empty", Mock(side_effect=AssertionError("unexpected per-step allocation")))
+
+    context.commit(accepted, indices, starts)
+
+    prepared = launches.prepare_commit_plan.call_args.kwargs
+    assert prepared["flush_request_indices"] is plan.flush_request_indices
+    assert prepared["flush_request_counts"] is plan.flush_request_counts
+    committed = launches.gdn_recoverssm_commit.call_args.kwargs
+    assert committed["flush_request_indices"].shape == (batch,)
+    assert committed["flush_request_counts"].shape == ((batch + 127) // 128,)
+    assert committed["flush_request_indices"].data_ptr() == plan.flush_request_indices.data_ptr()
+    assert committed["flush_request_counts"].data_ptr() == plan.flush_request_counts.data_ptr()
 
 
 def test_deferred_mode_cannot_skip_pending_publication(create_context, launches):

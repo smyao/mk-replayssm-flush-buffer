@@ -5,6 +5,8 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+RECOVERSSM_FLUSH_REQUEST_GROUP_SIZE = 128
+
 
 @triton.heuristics(
     {
@@ -45,15 +47,29 @@ def _prepare_commit_plan_kernel(
     state_boundary_recovery_lens_ptr=None,
     stride_pending=0,
     FLUSH_THRESHOLD: tl.constexpr = 0,
+    flush_request_indices_ptr=None,
+    flush_request_counts_ptr=None,
+    num_requests=0,
+    COMPACT_FLUSH: tl.constexpr = False,
+    BLOCK_REQUESTS: tl.constexpr = RECOVERSSM_FLUSH_REQUEST_GROUP_SIZE,
 ):
-    spec_idx = tl.program_id(0)
-    source_state_idx = tl.load(state_indices_ptr + spec_idx * stride_state_indices).to(tl.int64)
+    if COMPACT_FLUSH:
+        spec_idx = tl.program_id(0) * BLOCK_REQUESTS + tl.arange(0, BLOCK_REQUESTS)
+        row_mask = spec_idx < num_requests
+    else:
+        spec_idx = tl.program_id(0)
+        row_mask = True
+    source_state_idx = tl.load(
+        state_indices_ptr + spec_idx * stride_state_indices, mask=row_mask, other=null_block_id
+    ).to(tl.int64)
     request_idx = spec_idx
     if HAS_REQUEST_INDICES:
-        request_idx = tl.load(request_indices_ptr + spec_idx * stride_request_indices).to(tl.int64)
-    num_accepted = tl.load(num_accepted_ptr + request_idx * stride_num_accepted).to(tl.int32)
-    bos = tl.load(query_start_loc_ptr + spec_idx * stride_query_start_loc).to(tl.int64)
-    eos = tl.load(query_start_loc_ptr + (spec_idx + 1) * stride_query_start_loc).to(tl.int64)
+        request_idx = tl.load(request_indices_ptr + spec_idx * stride_request_indices, mask=row_mask, other=0).to(
+            tl.int64
+        )
+    num_accepted = tl.load(num_accepted_ptr + request_idx * stride_num_accepted, mask=row_mask, other=0).to(tl.int32)
+    bos = tl.load(query_start_loc_ptr + spec_idx * stride_query_start_loc, mask=row_mask, other=0).to(tl.int64)
+    eos = tl.load(query_start_loc_ptr + (spec_idx + 1) * stride_query_start_loc, mask=row_mask, other=0).to(tl.int64)
     query_len = (eos - bos).to(tl.int32)
     commit_len = tl.minimum(tl.maximum(num_accepted, 0), query_len)
     commit_len = tl.minimum(commit_len, SPEC_QUERY_LEN)
@@ -62,12 +78,16 @@ def _prepare_commit_plan_kernel(
     boundary_state_idx = null_block_id
     boundary_recovery_len = 0
     if ALIGN_MODE:
-        num_computed = tl.load(num_computed_ptr + request_idx * stride_num_computed).to(tl.int32)
+        num_computed = tl.load(num_computed_ptr + request_idx * stride_num_computed, mask=row_mask, other=0).to(
+            tl.int32
+        )
         final_num_computed = num_computed + commit_len
         # The checkpoint belongs to the page containing the last accepted token.
         final_state_col = tl.minimum(tl.maximum(final_num_computed - 1, 0) // mamba_block_size, block_table_width - 1)
         final_state_idx = tl.load(
-            block_table_ptr + request_idx * stride_block_table_row + final_state_col * stride_block_table_col
+            block_table_ptr + request_idx * stride_block_table_row + final_state_col * stride_block_table_col,
+            mask=row_mask,
+            other=null_block_id,
         ).to(tl.int64)
         next_boundary = (num_computed // mamba_block_size + 1) * mamba_block_size
         crosses_boundary = final_num_computed >= next_boundary
@@ -76,27 +96,30 @@ def _prepare_commit_plan_kernel(
             block_table_ptr
             + request_idx * stride_block_table_row
             + (next_boundary // mamba_block_size - 1) * stride_block_table_col,
-            mask=crosses_boundary,
+            mask=row_mask & crosses_boundary,
             other=null_block_id,
         ).to(tl.int64)
-    valid = (source_state_idx > null_block_id) & (commit_len > 0)
-    tl.store(commit_lens_ptr + spec_idx, tl.where(valid, commit_len, 0))
+    valid = row_mask & (source_state_idx > null_block_id) & (commit_len > 0)
+    tl.store(commit_lens_ptr + spec_idx, tl.where(valid, commit_len, 0), mask=row_mask)
     has_boundary = (boundary_state_idx > null_block_id) & (boundary_recovery_len > 0)
     # Predicate once per request, rather than reading several metadata arrays in
     # every head/value program merely to discover that it has no work.
-    tl.store(state_commit_lens_ptr + spec_idx, tl.where(valid & ~has_boundary, commit_len, 0))
-    tl.store(boundary_commit_lens_ptr + spec_idx, tl.where(valid & has_boundary, commit_len, 0))
+    tl.store(state_commit_lens_ptr + spec_idx, tl.where(valid & ~has_boundary, commit_len, 0), mask=row_mask)
+    tl.store(boundary_commit_lens_ptr + spec_idx, tl.where(valid & has_boundary, commit_len, 0), mask=row_mask)
     tl.store(
         final_state_indices_ptr + spec_idx,
         tl.where(valid, final_state_idx, null_block_id),
+        mask=row_mask,
     )
     tl.store(
         boundary_state_indices_ptr + spec_idx,
         tl.where(valid, boundary_state_idx, null_block_id),
+        mask=row_mask,
     )
     tl.store(
         boundary_recovery_lens_ptr + spec_idx,
         tl.where(valid, boundary_recovery_len, 0),
+        mask=row_mask,
     )
     if FLUSH_THRESHOLD > 0:
         # All layers share an accepted length, but each owns a copy of the
@@ -109,14 +132,27 @@ def _prepare_commit_plan_kernel(
         )
         total = pending + commit_len
         must_flush = (total >= FLUSH_THRESHOLD) | has_boundary | (final_state_idx != source_state_idx)
-        tl.store(flush_lens_ptr + spec_idx, tl.where(valid & must_flush, total, 0))
+        tl.store(flush_lens_ptr + spec_idx, tl.where(valid & must_flush, total, 0), mask=row_mask)
         # Inactive rows publish nothing in compact_conv_state. Zero their plan
         # scratch rather than carrying an unvalidated/recycled page count.
-        tl.store(next_pending_lens_ptr + spec_idx, tl.where(valid & ~must_flush, total, 0))
+        tl.store(next_pending_lens_ptr + spec_idx, tl.where(valid & ~must_flush, total, 0), mask=row_mask)
         tl.store(
             state_boundary_recovery_lens_ptr + spec_idx,
             tl.where(valid & has_boundary, pending + boundary_recovery_len, 0),
+            mask=row_mask,
         )
+        if COMPACT_FLUSH:
+            # Each program owns a disjoint fixed-size group. Prefix sums give
+            # unique compact destinations without atomics, a reset launch, or
+            # host reads. Consumers ignore the unwritten tail after the count.
+            active = (valid & must_flush & (final_state_idx > null_block_id)).to(tl.int32)
+            positions = tl.cumsum(active, axis=0) - 1
+            tl.store(
+                flush_request_indices_ptr + tl.program_id(0) * BLOCK_REQUESTS + positions,
+                spec_idx,
+                mask=active != 0,
+            )
+            tl.store(flush_request_counts_ptr + tl.program_id(0), tl.sum(active, axis=0))
 
 
 def prepare_commit_plan(
@@ -141,16 +177,35 @@ def prepare_commit_plan(
     next_pending_lens: torch.Tensor | None = None,
     state_boundary_recovery_lens: torch.Tensor | None = None,
     flush_threshold: int = 0,
+    flush_request_indices: torch.Tensor | None = None,
+    flush_request_counts: torch.Tensor | None = None,
 ) -> None:
     """Resolve accepted lengths and destinations into reusable plan buffers."""
     batch = state_indices.numel()
+    compact_flush = flush_request_indices is not None
+    if compact_flush != (flush_request_counts is not None):
+        raise ValueError("Deferred flush compaction requires both request indices and counts")
+    if compact_flush:
+        if flush_threshold <= 0:
+            raise ValueError("Flush request compaction requires a positive deferred threshold")
+        for tensor, minimum_size in (
+            (flush_request_indices, batch),
+            (flush_request_counts, triton.cdiv(batch, RECOVERSSM_FLUSH_REQUEST_GROUP_SIZE)),
+        ):
+            if tensor.ndim != 1 or tensor.numel() < minimum_size or tensor.dtype != torch.int32:
+                raise ValueError("Flush request metadata must be INT32 vectors covering the batch")
+            if tensor.stride(0) != 1 or tensor.device != state_indices.device:
+                raise ValueError("Flush request metadata must be contiguous and on the state-index device")
     if flush_threshold > 0:
         if any(t is None for t in (pending_lens, flush_lens, next_pending_lens, state_boundary_recovery_lens)):
             raise ValueError("Deferred RecoverSSM requires pending counts and all deferred plan outputs")
     elif any(t is not None for t in (pending_lens, flush_lens, next_pending_lens, state_boundary_recovery_lens)):
         raise ValueError("Deferred RecoverSSM plan buffers require a positive flush threshold")
+    if batch == 0:
+        return
     block_table_stride = (0, 0) if block_table is None else block_table.stride()
-    _prepare_commit_plan_kernel[(batch,)](
+    grid = (triton.cdiv(batch, RECOVERSSM_FLUSH_REQUEST_GROUP_SIZE),) if compact_flush else (batch,)
+    _prepare_commit_plan_kernel[grid](
         num_accepted_tokens,
         request_indices,
         state_indices,
@@ -180,5 +235,16 @@ def prepare_commit_plan(
         state_boundary_recovery_lens_ptr=state_boundary_recovery_lens,
         stride_pending=pending_lens.stride(0) if pending_lens is not None else 0,
         FLUSH_THRESHOLD=flush_threshold,
+        **(
+            {
+                "flush_request_indices_ptr": flush_request_indices,
+                "flush_request_counts_ptr": flush_request_counts,
+                "num_requests": batch,
+                "COMPACT_FLUSH": True,
+                "BLOCK_REQUESTS": RECOVERSSM_FLUSH_REQUEST_GROUP_SIZE,
+            }
+            if compact_flush
+            else {}
+        ),
         num_warps=1,
     )

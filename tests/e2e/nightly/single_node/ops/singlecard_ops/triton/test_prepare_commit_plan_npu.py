@@ -7,7 +7,10 @@ import torch
 
 pytest.importorskip("torch_npu")
 
-from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan  # noqa: E402
+from vllm_ascend.ops.triton.mamba.prepare_commit_plan import (  # noqa: E402
+    RECOVERSSM_FLUSH_REQUEST_GROUP_SIZE,
+    prepare_commit_plan,
+)
 
 
 @pytest.fixture
@@ -141,3 +144,78 @@ def test_deferred_plan_separates_conv_and_ssm_boundary_lengths(npu):
         device=npu,
     ).T
     torch.testing.assert_close(plan, expected)
+
+
+@pytest.mark.parametrize("batch", [1, 127, 128, 129, 257])
+@pytest.mark.parametrize("align_mode", [False, True])
+@pytest.mark.parametrize("graph_mode", [False, True])
+def test_compact_flush_plan_matches_scalar_plan_across_groups(npu, batch, align_mode, graph_mode):
+    """Compact only live flush rows; graph replays overwrite counts without reset."""
+    group_size = RECOVERSSM_FLUSH_REQUEST_GROUP_SIZE
+    groups = (batch + group_size - 1) // group_size
+    indices = torch.arange(1, batch + 1, dtype=torch.int32, device=npu)
+    indices[::13] = 0
+    starts = torch.arange(batch + 1, dtype=torch.int32, device=npu) * 8
+    mapping = torch.arange(batch - 1, -1, -1, dtype=torch.int32, device=npu)
+    counts = torch.arange(batch, dtype=torch.int32, device=npu) % 9
+    pending = torch.arange(3 * batch + 1, dtype=torch.int32, device=npu) % 7
+    computed = torch.arange(batch, dtype=torch.int32, device=npu) % 16
+    table = torch.arange(1, 3 * batch + 1, dtype=torch.int32, device=npu).view(batch, 3)
+    compact_plan = torch.full((9, batch + 3), -91, dtype=torch.int32, device=npu)
+    scalar_plan = torch.full_like(compact_plan, -91)
+    compact_rows = torch.full((batch + 3,), -77, dtype=torch.int32, device=npu)
+    compact_counts = torch.full((groups + 2,), -77, dtype=torch.int32, device=npu)
+
+    def launch(plan, compact):
+        prepare_commit_plan(
+            counts,
+            indices,
+            starts,
+            *plan[:6].unbind(),
+            spec_query_len=8,
+            null_block_id=0,
+            request_indices=mapping,
+            block_table=table if align_mode else None,
+            num_computed_tokens=computed if align_mode else None,
+            mamba_block_size=8 if align_mode else None,
+            pending_lens=pending,
+            flush_lens=plan[6],
+            next_pending_lens=plan[7],
+            state_boundary_recovery_lens=plan[8],
+            flush_threshold=7,
+            flush_request_indices=compact_rows if compact else None,
+            flush_request_counts=compact_counts if compact else None,
+        )
+
+    graph = None
+    if graph_mode:
+        launch(compact_plan, True)
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            launch(compact_plan, True)
+
+    # Mixed, empty, all-accepted, then mixed again catch stale IDs/counts in
+    # graph replay, including the partial last group and invalid source rows.
+    for phase in ("mixed", "empty", "full", "mixed"):
+        if phase == "empty":
+            counts.zero_()
+        elif phase == "full":
+            counts.fill_(8)
+        else:
+            counts.copy_(torch.arange(batch, dtype=torch.int32, device=npu) % 9)
+        launch(scalar_plan, False)
+        if graph is None:
+            launch(compact_plan, True)
+        else:
+            graph.replay()
+        torch.testing.assert_close(compact_plan, scalar_plan, rtol=0, atol=0)
+        flush_cpu = scalar_plan[6, :batch].cpu()
+        rows_cpu, counts_cpu = compact_rows.cpu(), compact_counts.cpu()
+        for group in range(groups):
+            begin, end = group * group_size, min(batch, (group + 1) * group_size)
+            expected = torch.nonzero(flush_cpu[begin:end] > 0).flatten().to(torch.int32) + begin
+            assert counts_cpu[group] == expected.numel()
+            torch.testing.assert_close(rows_cpu[begin : begin + expected.numel()], expected, rtol=0, atol=0)
+        assert torch.all(rows_cpu[batch:] == -77)
+        assert torch.all(counts_cpu[groups:] == -77)

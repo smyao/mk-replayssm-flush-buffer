@@ -73,6 +73,7 @@ def gdn_replay_layout_from_config(vllm_config: "VllmConfig") -> GDNReplayLayout:
         num_speculative_tokens=(spec.num_speculative_tokens or 0) if spec is not None else 0,
         value_dim=hf.linear_value_head_dim,
         key_dim=hf.linear_key_head_dim,
+        num_key_heads=hf.linear_num_key_heads // vllm_config.parallel_config.tensor_parallel_size,
     )
 
 

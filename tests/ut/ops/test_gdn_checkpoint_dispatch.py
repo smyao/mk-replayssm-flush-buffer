@@ -96,11 +96,14 @@ def test_checkpoint_export_uses_metadata_and_cache_dtype(monkeypatch, creates_ch
 
 
 def test_checkpoint_export_resets_only_written_deferred_pages(monkeypatch):
-    layout = GDNReplayLayout(num_value_heads=2, num_speculative_tokens=7, value_dim=8, key_dim=4)
+    layout = GDNReplayLayout(num_value_heads=2, num_speculative_tokens=7, value_dim=8, key_dim=4, num_key_heads=1)
     # Keep physical page padding to exercise the header's strided view.
     storage = torch.zeros((5, layout.storage_elements + 16))[:, : layout.storage_elements]
-    pending_lens, _ = layout.unpack(storage)
+    pending_lens, records, keys = layout.unpack(storage)
     pending_lens.fill_(6)
+    records.fill_(2.0)
+    keys.fill_(3.0)
+    original = storage.view(torch.int32).clone()
     initial = torch.zeros(4, 2, 8, 4)
     final = initial.transpose(-1, -2).contiguous()
     checkpoint = SimpleNamespace(
@@ -136,6 +139,8 @@ def test_checkpoint_export_resets_only_written_deferred_pages(monkeypatch):
     )
     reset_pending.assert_called_once()
     assert pending_lens.tolist() == [6, 0, 6, 0, 6]
+    original[[1, 3], 0] = 0
+    torch.testing.assert_close(storage.view(torch.int32), original, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(

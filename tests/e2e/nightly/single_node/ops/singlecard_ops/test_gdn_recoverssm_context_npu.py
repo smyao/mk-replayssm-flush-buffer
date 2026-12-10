@@ -279,8 +279,8 @@ def test_model_packed_page_commit(
 def deferred_packed_layer(device, channel_first):
     """Use production header/record views inside the shared physical page."""
     pages, hk, hv, dim, num_spec, padding = 5, 8, 24, 128, 7, 256
-    layout = GDNReplayLayout(hv, num_spec, dim, dim)
-    original_record_bytes = hv * layout.query_len * layout.record_width * 4
+    layout = GDNReplayLayout(hv, num_spec, dim, dim, hk)
+    original_record_bytes = hv * layout.query_len * (dim + dim + 1) * 4
     extra_bytes = layout.storage_elements * 4 - original_record_bytes
     layer, raw = packed_layer(
         device, pages, hk, hv, dim, dim, layout.query_len, torch.float32, channel_first, padding + extra_bytes
@@ -288,9 +288,10 @@ def deferred_packed_layer(device, channel_first):
     conv, checkpoint, original_replay = layer.kv_cache
     storage = original_replay.as_strided((pages, layout.storage_elements), (original_replay.stride(0), 1))
     storage.fill_(-91.0)
-    pending, records = layout.unpack(storage)
+    pending, records, keys = layout.unpack(storage)
     pending.zero_()
     records.fill_(float("nan"))
+    keys.fill_(float("nan"))
     # Bind both layers in channel-first logical order while retaining distinct
     # physical conv strides, as the real context permits.
     if not channel_first:
@@ -306,8 +307,13 @@ def check_deferred_padding(layer, raw):
     assert torch.all(storage[:, 1 : layout.header_elements] == -91.0)
     data_per_head = layout.capacity * layout.record_width
     for head in range(layout.num_value_heads):
-        end = layout.header_elements + head * layout.head_stride_elements + data_per_head
-        next_head = layout.header_elements + (head + 1) * layout.head_stride_elements
+        end = layout.records_offset_elements + head * layout.record_head_stride_elements + data_per_head
+        next_head = layout.records_offset_elements + (head + 1) * layout.record_head_stride_elements
+        assert torch.all(storage[:, end:next_head] == -91.0)
+    key_data_per_head = layout.capacity * layout.key_dim
+    for head in range(layout.num_key_heads):
+        end = layout.keys_offset_elements + head * layout.key_head_stride_elements + key_data_per_head
+        next_head = layout.keys_offset_elements + (head + 1) * layout.key_head_stride_elements
         assert torch.all(storage[:, end:next_head] == -91.0)
     assert torch.all(raw[:, -256:] == 165)
 
@@ -318,11 +324,12 @@ def check_deferred_padding(layer, raw):
 def test_deferred_prefix_copy_preserves_header_bits_and_private_page(npu, channel_first):
     layer, raw = deferred_packed_layer(npu, channel_first)
     conv, checkpoint, storage = layer.kv_cache
-    pending, records = layer._gdn_replay_layout.unpack(storage)
+    pending, records, keys = layer._gdn_replay_layout.unpack(storage)
     source, destination = 1, 3
     conv[source].fill_(3.5)
     checkpoint[source].fill_(0.75)
     records[source].fill_(0.125)
+    keys[source].fill_(0.375)
     # Integer 6 aliases a subnormal FP32 value: a numerical cast or flush-to-
     # zero in the actual NPU stack/copy path would corrupt this header.
     pending[source] = 6
@@ -341,6 +348,7 @@ def test_deferred_prefix_copy_preserves_header_bits_and_private_page(npu, channe
     torch.testing.assert_close(raw.cpu(), expected, atol=0, rtol=0)
     assert pending.cpu().tolist() == [0, 6, 0, 6, 0]
     records[destination].zero_()
+    keys[destination].zero_()
     pending[destination] = 0
     torch.testing.assert_close(raw[source].cpu(), expected[source], atol=0, rtol=0)
     torch.testing.assert_close(raw[0].cpu(), expected[0], atol=0, rtol=0)
@@ -357,6 +365,7 @@ def test_deferred_context_accumulates_and_flushes_multiple_layers(npu, monkeypat
     layers, backings = zip(*pairs)
     context = gdn_context.GDNRecoverSSMCommitContext.create(layers, spec_query_len=8, max_num_reqs=4)
     assert context.conv_shared_dim_stride is None
+    assert context._state_commit_cache_address_stride_table.shape == (3, 2, len(layers))
     offsets = [0, 8, 16, 24, 24]
     starts = torch.tensor(offsets, dtype=torch.int32, device=npu)
     indices = torch.tensor([1, 2, 0, 3], dtype=torch.int32, device=npu)
@@ -382,6 +391,7 @@ def test_deferred_context_accumulates_and_flushes_multiple_layers(npu, monkeypat
     for step, accepted_by_page in enumerate(((3, 6), (0, 8), (3, 2), (1, 5), (0, 1), (8, 1))):
         order = [1, 2, 0, 3] if step % 2 == 0 else [2, 1, 0, 3]
         accepted = [accepted_by_page[page - 1] for page in order[:2]]
+        flush_rows = [row for row, page in enumerate(order[:2]) if pending_cpu[page] + accepted[row] >= 7]
         indices.copy_(torch.tensor(order, dtype=torch.int32, device=npu))
         counts.copy_(torch.tensor([*accepted, 8, 8], dtype=torch.int32, device=npu))
         expected_layers = []
@@ -395,6 +405,7 @@ def test_deferred_context_accumulates_and_flushes_multiple_layers(npu, monkeypat
                 *inputs,
                 checkpoint_state=checkpoint,
                 replay_cache=cache.replay,
+                replay_keys=cache.replay_keys,
                 pending_lens=cache.pending_lens,
                 replay_capacity=cache.replay_layout.capacity,
                 query_start_loc=starts,
@@ -408,11 +419,25 @@ def test_deferred_context_accumulates_and_flushes_multiple_layers(npu, monkeypat
             expected_state, expected_conv = before_state.clone(), before_conv.clone()
             for row, page in enumerate(order[:2]):
                 count, prior = accepted[row], pending_cpu[page]
+                layout = cache.replay_layout
+                expected_page_records = expected_records[page]
                 check_accuracy(
                     cache.replay[page, :, prior : prior + 8],
-                    expected_records[page],
+                    torch.cat(
+                        (expected_page_records[..., : layout.value_dim], expected_page_records[..., -1:]), dim=-1
+                    ),
                     record_property,
                     f"{label}/page{page}/records",
+                )
+                check_accuracy(
+                    cache.replay_keys[page, :, prior : prior + 8],
+                    expected_page_records[
+                        :: layout.num_value_heads // layout.num_key_heads,
+                        :,
+                        layout.value_dim : layout.value_dim + layout.key_dim,
+                    ],
+                    record_property,
+                    f"{label}/page{page}/keys",
                 )
                 golden[layer_no][page] = histories[row][count]
                 if prior + count >= 7:
@@ -420,12 +445,15 @@ def test_deferred_context_accumulates_and_flushes_multiple_layers(npu, monkeypat
                 if count:
                     expected_conv[page, :, :HISTORY] = before_conv[page, :, count - 1 : count - 1 + HISTORY]
                 cache.replay[page, :, prior + count :].fill_(float("nan"))
+                cache.replay_keys[page, :, prior + count :].fill_(float("nan"))
             expected_layers.append((expected_state, expected_conv, before_state))
 
         if graph is None:
             commit()
         else:
             graph.replay()
+        assert context.commit_plan.flush_request_counts[:1].cpu().tolist() == [len(flush_rows)]
+        assert context.commit_plan.flush_request_indices[: len(flush_rows)].cpu().tolist() == flush_rows
         for row, page in enumerate(order[:2]):
             total = pending_cpu[page] + accepted[row]
             pending_cpu[page] = 0 if total >= 7 else total
@@ -479,6 +507,7 @@ def test_deferred_context_canonicalizes_boundaries_and_migration(
                 *inputs,
                 checkpoint_state=checkpoint,
                 replay_cache=cache.replay,
+                replay_keys=cache.replay_keys,
                 pending_lens=cache.pending_lens,
                 replay_capacity=14,
                 query_start_loc=starts,
@@ -487,6 +516,7 @@ def test_deferred_context_canonicalizes_boundaries_and_migration(
             )
             check_accuracy(output, expected_out, record_property, f"boundary/step{step}/layer{layer_no}/verify")
             cache.replay[1, :, (first_count if step else 0) + accepted :].fill_(float("nan"))
+            cache.replay_keys[1, :, (first_count if step else 0) + accepted :].fill_(float("nan"))
             if step == 0:
                 golden[layer_no][1] = histories[0][accepted]
                 expected_layers.append(before_state)
@@ -521,6 +551,8 @@ def test_deferred_context_canonicalizes_boundaries_and_migration(
                 assert cache.pending_lens.cpu().tolist() == [0, first_count, 0, 0, 0]
 
     assert context.commit_plan.flush_lens.cpu().tolist() == [first_count + count]
+    assert context.commit_plan.flush_request_counts.cpu().tolist() == [1]
+    assert context.commit_plan.flush_request_indices.cpu().tolist() == [0]
     assert context.commit_plan.next_pending_lens.cpu().tolist() == [0]
     boundary_length = block_size - prior % block_size
     assert context.commit_plan.state_boundary_recovery_lens.cpu().tolist() == [

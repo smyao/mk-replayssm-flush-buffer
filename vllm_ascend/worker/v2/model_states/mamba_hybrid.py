@@ -44,7 +44,13 @@ from vllm.v1.worker.mamba_utils import (
 )
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.models.gdn_replay_layout import GDNReplayLayout
 from vllm_ascend.models.qwen_gdn_recoverssm import use_gdn_deferred_flush
+from vllm_ascend.ops.triton.mamba.precopy import (
+    GDN_STATE_KIND_CHECKPOINT,
+    GDN_STATE_KIND_NONE,
+    GDN_STATE_KIND_REPLAY,
+)
 from vllm_ascend.utils import model_uses_kimi_kda, model_uses_kpool_indexer
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
@@ -75,6 +81,15 @@ class _LayerwiseMambaCopyState:
     pending_layers: set[str]
 
 
+@dataclass
+class _GDNReplayPrecopyState:
+    """Immutable device metadata bound to one initialized copy context."""
+
+    ctx: MambaSpecDecodeGPUContext
+    state_kinds: torch.Tensor
+    geometry: tuple[int, ...]
+
+
 class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
     """Mamba state with Ascend-specific attention metadata construction.
 
@@ -99,6 +114,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         self._layerwise_mamba_copy: _LayerwiseMambaCopyState | None = None
         self._layer_state_ranges: dict[str, tuple[int, int]] | None = None
         self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
+        self._gdn_replay_precopy: _GDNReplayPrecopyState | None = None
 
     def _ensure_mamba_state_copy_funcs(self, kv_cache_config: KVCacheConfig) -> None:
         if self._mamba_state_copy_funcs is not None:
@@ -112,8 +128,9 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             # Move the packed header/records together with the checkpoint when
             # align pre-copy selects a new private running page. Copying only
             # conv/checkpoint would silently lose the unflushed accepted tokens.
-            # The temporal descriptor copies the complete flat third component,
-            # including its header and alignment padding, in the existing launch.
+            # Upstream requires the temporal descriptor to allocate and bind
+            # this component. The Ascend pre-copy dispatch below narrows the
+            # actual copy to its header and accepted prefixes in the same launch.
             copy_funcs = dict(copy_funcs)
             copy_funcs[gdn_type] = (*copy_funcs[gdn_type], get_temporal_copy_spec)
         validate_mamba_state_copy_funcs(mamba_groups, copy_funcs)
@@ -126,6 +143,124 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             # than extending an already initialized two-component context.
             self._ensure_mamba_state_copy_funcs(kv_cache_config)
         super().initialize_kv_cache(kv_cache_config, block_tables)
+        ctx = getattr(self, "_mamba_ctx", None)
+        if ctx is not None and ctx.is_initialized:
+            self._ensure_gdn_replay_precopy(ctx, kv_cache_config)
+
+    def _ensure_gdn_replay_precopy(self, ctx: MambaSpecDecodeGPUContext, kv_cache_config: KVCacheConfig) -> None:
+        """Bind the replay state kinds once, in the upstream descriptor order.
+
+        No device values are inspected. Cache addresses and the state kinds
+        stay fixed across iterations and graph replays, like the parent ctx.
+        """
+        cached = self._gdn_replay_precopy
+        if cached is not None and cached.ctx is ctx:
+            return
+        self._gdn_replay_precopy = None
+        if not use_gdn_deferred_flush(self.vllm_config):
+            return
+        forward_context = self.vllm_config.compilation_config.static_forward_context
+        state_kinds = []
+        layout: GDNReplayLayout | None = None
+        for group_id in ctx.mamba_group_ids:
+            group = kv_cache_config.kv_cache_groups[group_id]
+            for name in group.layer_names:
+                spec = mamba_utils._get_mamba_spec_for_layer(group, name)
+                layer = forward_context[name]
+                copy_funcs = mamba_utils._get_mamba_gpu_state_copy_funcs(spec, layer, self._mamba_state_copy_funcs)
+                is_gdn = spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN
+                if not is_gdn:
+                    state_kinds.extend([GDN_STATE_KIND_NONE] * len(copy_funcs))
+                    continue
+                layer_layout = getattr(layer, "_gdn_replay_layout", None)
+                if not isinstance(layer_layout, GDNReplayLayout) or len(copy_funcs) != 3:
+                    raise ValueError("Deferred GDN pre-copy requires three bound states and a replay layout")
+                if layout is not None and layer_layout != layout:
+                    raise ValueError("Deferred GDN pre-copy requires the same replay geometry across layers")
+                # Validate the actual bound third component, including padded
+                # page strides, before its address is consumed by the kernel.
+                layer_layout.unpack(layer.kv_cache[2])
+                layout = layer_layout
+                state_kinds.extend((GDN_STATE_KIND_NONE, GDN_STATE_KIND_CHECKPOINT, GDN_STATE_KIND_REPLAY))
+        if len(state_kinds) != ctx.num_states:
+            raise ValueError("Deferred GDN pre-copy metadata does not match the initialized Mamba context")
+        if layout is None:
+            return
+        self._gdn_replay_precopy = _GDNReplayPrecopyState(
+            ctx=ctx,
+            state_kinds=torch.tensor(state_kinds, dtype=torch.int32, device=self.device),
+            geometry=(
+                layout.flush_threshold,
+                layout.num_value_heads,
+                layout.num_key_heads,
+                layout.record_width,
+                layout.key_dim,
+                layout.records_offset_elements,
+                layout.record_head_stride_elements,
+                layout.keys_offset_elements,
+                layout.key_head_stride_elements,
+            ),
+        )
+
+    def _run_mamba_precopy(
+        self,
+        ctx: MambaSpecDecodeGPUContext,
+        num_reqs: int,
+        idx_mapping: torch.Tensor | None,
+        state_range: tuple[int, int] | None = None,
+    ) -> None:
+        replay = self._gdn_replay_precopy
+        if state_range is None and replay is None:
+            ctx.run_fused_precopy(
+                num_reqs,
+                self._mamba_state_idx_gpu,
+                self._mamba_src_col_gpu,
+                self._mamba_src_off_gpu,
+                idx_mapping,
+            )
+            return
+        if not ctx.is_initialized or num_reqs == 0:
+            return
+        if replay is not None and replay.ctx is not ctx:
+            raise RuntimeError("Deferred GDN pre-copy metadata belongs to a different cache context")
+        start, end = state_range if state_range is not None else (0, ctx.num_states)
+        metadata = (
+            ctx.state_base_addrs,
+            ctx.state_block_strides,
+            ctx.state_elem_sizes,
+            ctx.state_inner_sizes,
+            ctx.state_conv_widths,
+            ctx.state_group_indices,
+            ctx.state_dim_row_count,
+            ctx.state_dim_row_stride,
+        )
+        state_kinds = None if replay is None else replay.state_kinds
+        if state_range is not None:
+            metadata = tuple(tensor[start:end] for tensor in metadata)
+            if state_kinds is not None:
+                state_kinds = state_kinds[start:end]
+        # Preserve the patched Ascend tile count and all upstream copy metadata.
+        # Replay components add a branch inside this launch, not another kernel.
+        # Layerwise connector copies retain their existing 2D single-tile grid.
+        temporal_tiles = mamba_utils._TEMPORAL_TILES if state_range is None else 1
+        grid = (num_reqs, end - start, temporal_tiles) if state_range is None else (num_reqs, end - start)
+        mamba_utils.precopy_mamba_align_fused_kernel[grid](
+            self._mamba_state_idx_gpu,
+            self._mamba_src_col_gpu,
+            self._mamba_src_off_gpu,
+            ctx.block_table_ptrs,
+            ctx.block_table_stride_req,
+            *metadata,
+            idx_mapping,
+            num_reqs,
+            COPY_BLOCK_SIZE=_COPY_BLOCK_SIZE,
+            CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
+            HAS_IDX_MAPPING=idx_mapping is not None,
+            ZERO_TEMPORAL_TOKEN_BIAS=state_range is None and ctx.replayssm is not None,
+            TEMPORAL_TILES=temporal_tiles,
+            gdn_state_kind_ptr=state_kinds,
+            GDN_REPLAY_GEOMETRY=None if replay is None else replay.geometry,
+        )
 
     def _get_layer_state_ranges(self, kv_cache_config: KVCacheConfig) -> dict[str, tuple[int, int]]:
         """Map every mamba layer name to its (start, end) range in the
@@ -210,8 +345,6 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         state_range = (self._layer_state_ranges or {}).get(layer_name)
         if state_range is None:
             return
-        start, end = state_range
-        ctx = pending.ctx
         # Same kernel and arguments as MambaSpecDecodeGPUContext.run_fused_
         # precopy, restricted to one layer's state rows: the grid's second
         # axis is the state index and the kernel fast-exits per request when
@@ -219,26 +352,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         # Resolved through the mamba_utils module attribute so the NPU-safe
         # kernel installed by patch_mamba_utils is used (upstream's uint64
         # vectorized temporal copy faults the Ascend vector core).
-        mamba_utils.precopy_mamba_align_fused_kernel[(pending.num_reqs, end - start)](
-            self._mamba_state_idx_gpu,
-            self._mamba_src_col_gpu,
-            self._mamba_src_off_gpu,
-            ctx.block_table_ptrs,
-            ctx.block_table_stride_req,
-            ctx.state_base_addrs[start:end],
-            ctx.state_block_strides[start:end],
-            ctx.state_elem_sizes[start:end],
-            ctx.state_inner_sizes[start:end],
-            ctx.state_conv_widths[start:end],
-            ctx.state_group_indices[start:end],
-            ctx.state_dim_row_count[start:end],
-            ctx.state_dim_row_stride[start:end],
-            pending.idx_mapping,
-            pending.num_reqs,
-            COPY_BLOCK_SIZE=_COPY_BLOCK_SIZE,
-            CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
-            HAS_IDX_MAPPING=True,
-        )
+        self._run_mamba_precopy(pending.ctx, pending.num_reqs, pending.idx_mapping, state_range)
         pending.pending_layers.discard(layer_name)
 
     def _ensure_align_ctx(
@@ -265,6 +379,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 self._mamba_state_copy_funcs,
                 [block_tables[gid] for gid in mamba_group_ids],
             )
+        self._ensure_gdn_replay_precopy(ctx, kv_cache_config)
         return ctx
 
     def preprocess_state(
@@ -327,13 +442,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 raise RuntimeError("Previous Mamba bulk copy was not consumed")
             self._pending_bulk_copy = (ctx, num_reqs, input_batch.idx_mapping)
             return
-        ctx.run_fused_precopy(
-            num_reqs,
-            self._mamba_state_idx_gpu,
-            self._mamba_src_col_gpu,
-            self._mamba_src_off_gpu,
-            input_batch.idx_mapping,
-        )
+        self._run_mamba_precopy(ctx, num_reqs, input_batch.idx_mapping)
 
     def copy_state_after_kv_load(self) -> None:
         """Run bulk pre-copy before eager execution or FULL graph replay."""
@@ -342,13 +451,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             return
         self._pending_bulk_copy = None
         ctx, num_reqs, idx_mapping = pending
-        ctx.run_fused_precopy(
-            num_reqs,
-            self._mamba_state_idx_gpu,
-            self._mamba_src_col_gpu,
-            self._mamba_src_off_gpu,
-            idx_mapping,
-        )
+        self._run_mamba_precopy(ctx, num_reqs, idx_mapping)
 
     def finish_execution(self, *, failed: bool) -> None:
         if failed:

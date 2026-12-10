@@ -25,6 +25,8 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
+from vllm_ascend.config_utils import uses_mooncake_pull
+
 
 @dataclass(kw_only=True)
 class AlignedKVCacheTensor(KVCacheTensor):
@@ -167,19 +169,7 @@ def supports_component_major_mla_pd(vllm_config: VllmConfig) -> bool:
     This helper identifies connector support, not cross-endpoint agreement.
     """
     kv_transfer_config = vllm_config.kv_transfer_config
-    if kv_transfer_config is None:
-        return True
-
-    # Connectors loaded through a custom module path are not identified by the
-    # registry name, so conservatively fall back to the legacy layout.
-    if getattr(kv_transfer_config, "kv_connector_module_path", None) is not None:
-        return False
-
-    connector_name = getattr(kv_transfer_config, "kv_connector", None)
-    if connector_name == "MooncakeConnectorV2":
-        extra_config = getattr(kv_transfer_config, "kv_connector_extra_config", {})
-        return not extra_config.get("use_layerwise", False)
-    return connector_name == "MooncakePullConnector"
+    return kv_transfer_config is None or uses_mooncake_pull(kv_transfer_config)
 
 
 @dataclass(frozen=True, kw_only=True)

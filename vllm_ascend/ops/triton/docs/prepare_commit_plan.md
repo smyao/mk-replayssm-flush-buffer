@@ -2,9 +2,9 @@
 
 ## Description
 
-[`prepare_commit_plan`](../mamba/prepare_commit_plan.py#L96) translates sampler
+[`prepare_commit_plan`](../mamba/prepare_commit_plan.py) translates sampler
 acceptance and speculative metadata into a per-row commit plan. One Triton
-program handles each speculative row. The wrapper derives the one-dimensional
+program handles each speculative row by default. The wrapper derives the one-dimensional
 grid and input strides. [GDN RecoverSSM commit](gdn_recoverssm_commit.md) consumes the plan
 for state reconstruction and optional convolution compaction.
 
@@ -26,6 +26,15 @@ the source. Otherwise it retains `p+c` pending records. The SSM boundary
 length is `p + boundary_recovery_lens`; convolution continues using the
 original per-round `c` and `boundary_recovery_lens`. Inactive rows get zero
 deferred outputs and do not update their stored pending counts.
+
+Deferred callers can also supply compact flush outputs. In this mode one
+program processes up to 128 rows, using a prefix sum to pack the row IDs
+requiring a flush and having a valid final page. Group `g` writes its IDs at
+offset `128*g` and its active count at `g`. All padded lanes are masked.
+Consumers read only the first `count[g]` IDs of each group; the unused tail
+is intentionally left untouched. The same launch writes the ordinary plan,
+so this requires no extra reset, compaction launch, atomic counter, or host
+read. Acceptance changes affect device data without changing graph addresses.
 
 ## Parameters
 
@@ -50,15 +59,21 @@ deferred outputs and do not update their stored pending counts.
 | `flush_lens` | Output | Cumulative SSM flush length, or zero when no flush is needed | INT32 | Contiguous `[B]` |
 | `next_pending_lens` | Output | Pending count to publish after SSM and conv work | INT32 | Contiguous `[B]` |
 | `state_boundary_recovery_lens` | Output | Cumulative SSM boundary prefix length | INT32 | Contiguous `[B]` |
+| `flush_request_indices` | Output | Optional compact original row IDs in disjoint groups of 128 | INT32 | Contiguous capacity at least `B` |
+| `flush_request_counts` | Output | Optional number of active IDs in each group | INT32 | Contiguous capacity at least `ceil(B / 128)` |
 
 The wrapper returns `None` and writes six output vectors in place, plus
 three deferred vectors when enabled. All deferred tensors must be supplied
 together with a positive threshold. The caller guarantees `0 <= p < D` and
 replay capacity of at least `D-1+Q`.
+The two compact outputs must be supplied together, on the state-index device,
+with deferred planning enabled. Their contents are runtime data; the compact
+mode and group width are compile-time parameters. The wrapper returns without
+a launch for an empty batch.
 
 ## Constraints
 
-The caller supplies same-device tensors, a nonempty batch, nondecreasing
+The caller supplies same-device tensors, nondecreasing
 offsets, valid sampler mappings and page IDs, and output capacity for at least
 `B` rows. In align mode, the block table, prior lengths and block size must
 be supplied together. The block size must be at least the window capacity,
@@ -67,7 +82,7 @@ positive boundary page ID to determine whether to consume the boundary
 recovery length. Output capacity beyond `B` is left untouched.
 
 The GDN integration exercises this planner in eager and commit graph paths.
-The standalone tests below run eagerly.
+The standalone tests below cover eager execution and graph replay.
 
 ## Origin and Differences
 
@@ -86,6 +101,10 @@ Deferred cases cover all 63 combinations of `p=0..6` and `c=0..8`, strided
 page counters, mapped sampler rows, cumulative boundary lengths, and forced
 flush on page relocation. These new cases require NPU execution to validate
 backend compilation and launch behavior.
+Compact-plan cases compare every plan vector against the scalar path for
+batch sizes 1, 127, 128, 129, and 257, with and without alignment. They check
+group counts, row ordering, and untouched tails through mixed, empty, and
+full flush sets while reusing captured graph buffers.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_prepare_commit_plan_npu.py

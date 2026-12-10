@@ -50,6 +50,8 @@ verify reconstructs its temporary FP32 state from the checkpoint and records
 candidate records to `[n:n + query_length]`. The checkpoint, pending count,
 accepted prefix, and head padding remain unchanged. Reconstruction stays inside
 the kernel; it does not write an intermediate checkpoint to HBM.
+A zero pending count loads the checkpoint directly, bypassing replay accumulator
+initialization and the reconstruction loop.
 
 The caller publishes the accepted prefix after sampling and completes any
 required checkpoint flush before updating the count. With `Q=8`, `C=14`, and a
@@ -81,7 +83,8 @@ counts, and `K/V` the key/value widths.
 | `q`, `k` | Input | Query and key, each `[1, T, HK, K]` | BF16 in the NPU tests, converted to FP32 in the kernel | ND with inner strides `(K, 1)` |
 | `v` | Input | Values `[1, T, HV, V]` | BF16 in the NPU tests, converted to FP32 in the kernel | ND with inner strides `(V, 1)` |
 | `checkpoint_state` | Input | Persistent state `[P, HV, V, K]`, read during verification | FP32 or BF16 | Paged ND with explicit strides |
-| `replay_cache` | Input/Output | Caller-supplied buffer `[P, HV, C, V + K + 1]`; deferred verification reads the accepted prefix and appends candidates | FP32 | Paged ND with explicit strides |
+| `replay_cache` | Input/Output | Caller-supplied packed buffer `[P, HV, C, V + K + 1]`, or correction/decay buffer `[P, HV, C, V + 1]` when `replay_keys` is supplied | FP32 | Paged ND with explicit strides |
+| `replay_keys` | Input/Output | Optional shared normalized keys `[P, HK, C, K]`; default `None` preserves packed records | FP32 | Paged ND with explicit strides |
 | `pending_lens` | Input | Optional accepted record counts `[P]`, indexed by source page; default `None` selects immediate verification | INT32 or INT64 | Strided 1D; may be a view of page headers |
 | `query_start_loc` | Input | Cumulative token offsets `[B + 1]` | INT32 or INT64 | Strided 1D |
 | `state_indices` | Input | Source page IDs `[B]`. Nonpositive IDs select inactive rows | INT32 or INT64 | Strided 1D |
@@ -105,6 +108,21 @@ Only the first value tile writes key and decay; value tiles write disjoint
 correction slices. No full `[V, K]` state is stored per speculative token.
 Replay payload per page is `4 * HV * C * (V + K + 1)` bytes, excluding checkpoint,
 convolution, outputs and metadata. This is a storage formula, not measured memory.
+
+With `replay_keys`, each value-head record contains `u` at `[..., :V]` and
+`d` at `[..., V]`; `k_hat` is stored once per key head in the separate logical
+view. The first value tile of the first value head in each GQA group owns the
+key write. Other value heads never write that key location, avoiding races.
+All heads still compute their own correction and decay. Both views may share
+one physical page allocation and retain independent padded head strides.
+
+The split payload is `4 * C * (HV * (V + 1) + HK * K)` bytes per page before
+padding. For `HV=24, HK=8, K=V=128, C=14`, it saves 114,688 bytes (112 KiB)
+of raw record payload relative to packed records. This removes duplicate key
+storage and stores; independent value-head programs can still load the same
+shared key and perform normalization independently. It is not a measured
+latency or HBM bandwidth reduction. Supplying keys changes the JIT signature;
+changing pending counts does not.
 
 ## Constraints
 
@@ -133,6 +151,13 @@ convolution, outputs and metadata. This is a storage formula, not measured memor
   a larger value tile on Ascend 950 when the request/head grid is large enough.
 
 ## Test Cases
+
+The [split-key tests](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_split_keys_npu.py)
+cover eager and graph execution for `HK/HV=8/24, K=V=128` and ragged dimensions,
+multiple rounds with accepted counts `3,3,3,6,8`, poisoned rejected tails,
+null/zero-query rows, and exact preservation of headers and padding. Outputs and
+records are compared to the independent FP64 recurrence. NPU accuracy and
+performance evidence for these changes is pending.
 
 ### Reference implementations
 

@@ -23,6 +23,7 @@ def _gdn_recoverssm_verify_kernel(
     v_ptr,
     state_ptr,
     replay_ptr,
+    replay_keys_ptr,
     pending_lens_ptr,
     query_start_loc_ptr,
     state_indices_ptr,
@@ -43,6 +44,7 @@ def _gdn_recoverssm_verify_kernel(
     stride_v_head: tl.constexpr,
     state_strides: tl.constexpr,
     replay_strides: tl.constexpr,
+    replay_key_strides: tl.constexpr,
     stride_out_token: tl.constexpr,
     stride_out_head: tl.constexpr,
     stride_query_start_loc: tl.constexpr,
@@ -57,6 +59,7 @@ def _gdn_recoverssm_verify_kernel(
     SPEC_QUERY_LEN: tl.constexpr,
     REPLAY_CAPACITY: tl.constexpr,
     HAS_PENDING: tl.constexpr,
+    SPLIT_KEYS: tl.constexpr,
     USE_QK_L2NORM: tl.constexpr,
 ):
     # Preserve physical page layouts, including padding between blocks or heads.
@@ -132,17 +135,34 @@ def _gdn_recoverssm_verify_kernel(
             return
         pending_len = pending_len.to(tl.int32)
 
+    key_head = pid_h // (NUM_VALUE_HEADS // NUM_KEY_HEADS)
     replay_head_ptr = replay_ptr + state_idx * stride_replay_block + pid_h * stride_replay_head
-    if HAS_PENDING:
+    if SPLIT_KEYS:
+        key_head_ptr = replay_keys_ptr + state_idx * replay_key_strides[0] + key_head * replay_key_strides[1]
+    state_ptrs = (
+        state_ptr
+        + state_idx * stride_state_block
+        + pid_h * stride_state_head
+        + offs_v[:, None] * stride_state_v
+        + offs_k[None, :] * stride_state_k
+    )
+    if HAS_PENDING and pending_len > 0:
         # Match commit's reverse FP32 accumulation, including the explicit
         # FMA. Load the checkpoint after composition so its tile need not stay
         # live throughout the replay loop. No restored state is written to GM.
         recovery_decay = tl.full([BK], 1.0, tl.float32)
         recovery_correction = tl.zeros([BV, BK], tl.float32)
         for offset in range(pending_len):
-            record_ptr = replay_head_ptr + (pending_len - offset - 1) * stride_replay_position
+            record_pos = pending_len - offset - 1
+            record_ptr = replay_head_ptr + record_pos * stride_replay_position
+            if SPLIT_KEYS:
+                key_ptrs = key_head_ptr + record_pos * replay_key_strides[2] + offs_k * replay_key_strides[3]
+                decay_ptr = record_ptr + V * stride_replay_dim
+            else:
+                key_ptrs = record_ptr + (V + offs_k) * stride_replay_dim
+                decay_ptr = record_ptr + (V + K) * stride_replay_dim
             normalized_k = tl.load(
-                record_ptr + (V + offs_k) * stride_replay_dim,
+                key_ptrs,
                 mask_k,
                 0.0 if mask_k is not None else None,
             ).to(tl.float32)
@@ -151,24 +171,17 @@ def _gdn_recoverssm_verify_kernel(
                 mask_v,
                 0.0 if mask_v is not None else None,
             ).to(tl.float32)
-            decay = tl.load(record_ptr + (V + K) * stride_replay_dim)
+            decay = tl.load(decay_ptr)
             weighted_k = normalized_k * recovery_decay
             recovery_correction = tl.fma(correction[:, None], weighted_k[None, :], recovery_correction)
             recovery_decay *= decay
 
-    state_ptrs = (
-        state_ptr
-        + state_idx * stride_state_block
-        + pid_h * stride_state_head
-        + offs_v[:, None] * stride_state_v
-        + offs_k[None, :] * stride_state_k
-    )
-    state = tl.load(state_ptrs, mask=mask_state, other=0.0 if mask_state is not None else None).to(tl.float32)
-    if HAS_PENDING:
-        if pending_len > 0:
-            state = state * recovery_decay[None, :] + recovery_correction
+        state = tl.load(state_ptrs, mask=mask_state, other=0.0 if mask_state is not None else None).to(tl.float32)
+        state = state * recovery_decay[None, :] + recovery_correction
+    else:
+        # A complete checkpoint needs neither an accumulator nor record loads.
+        state = tl.load(state_ptrs, mask=mask_state, other=0.0 if mask_state is not None else None).to(tl.float32)
 
-    key_head = pid_h // (NUM_VALUE_HEADS // NUM_KEY_HEADS)
     neg_A = -tl.exp(tl.load(A_log_ptr + pid_h).to(tl.float32))
     dt_bias = tl.load(dt_bias_ptr + pid_h).to(tl.float32)
     q_start = q_ptr + bos * stride_q_token + key_head * stride_q_head + offs_k
@@ -218,11 +231,23 @@ def _gdn_recoverssm_verify_kernel(
         record_ptr = replay_head_ptr + (pending_len + token_offset) * stride_replay_position
         tl.store(record_ptr + offs_v * stride_replay_dim, correction, mask_v)
         if pid_v == 0:
-            tl.store(record_ptr + (V + offs_k) * stride_replay_dim, normalized_k, mask_k)
-            tl.store(record_ptr + (V + K) * stride_replay_dim, decay)
+            if SPLIT_KEYS:
+                # A single value head owns each shared key write. Other heads
+                # compute the same normalized key but never race on its page.
+                if pid_h % (NUM_VALUE_HEADS // NUM_KEY_HEADS) == 0:
+                    key_ptrs = (
+                        key_head_ptr
+                        + (pending_len + token_offset) * replay_key_strides[2]
+                        + offs_k * replay_key_strides[3]
+                    )
+                    tl.store(key_ptrs, normalized_k, mask_k)
+                tl.store(record_ptr + V * stride_replay_dim, decay)
+            else:
+                tl.store(record_ptr + (V + offs_k) * stride_replay_dim, normalized_k, mask_k)
+                tl.store(record_ptr + (V + K) * stride_replay_dim, decay)
 
 
-def validate_gdn_state_replay(checkpoint, replay, hv, dv, dk, spec_query_len, replay_capacity=None):
+def validate_gdn_state_replay(checkpoint, replay, hv, dv, dk, spec_query_len, replay_capacity=None, replay_keys=None):
     capacity = spec_query_len if replay_capacity is None else replay_capacity
     if spec_query_len < 1 or capacity < spec_query_len:
         raise ValueError("GDN RecoverSSM replay capacity must cover the speculative window")
@@ -230,12 +255,25 @@ def validate_gdn_state_replay(checkpoint, replay, hv, dv, dk, spec_query_len, re
         raise ValueError("GDN RecoverSSM checkpoint has incompatible shape")
     if checkpoint.dtype not in (torch.bfloat16, torch.float32):
         raise ValueError("GDN RecoverSSM checkpoint must be BF16 or FP32")
-    if replay.shape != (checkpoint.shape[0], hv, capacity, dv + dk + 1):
+    record_width = dv + 1 if replay_keys is not None else dv + dk + 1
+    if replay.shape != (checkpoint.shape[0], hv, capacity, record_width):
         raise ValueError("GDN RecoverSSM replay has incompatible shape")
     if replay.dtype != torch.float32:
         raise ValueError("GDN RecoverSSM replay must be FP32")
     if replay.device != checkpoint.device:
         raise ValueError("GDN RecoverSSM replay and checkpoint must share a device")
+    if replay_keys is not None:
+        if (
+            replay_keys.ndim != 4
+            or replay_keys.shape[0] != checkpoint.shape[0]
+            or replay_keys.shape[2:] != (capacity, dk)
+        ):
+            raise ValueError("GDN RecoverSSM replay keys have incompatible shape")
+        hk = replay_keys.shape[1]
+        if hk < 1 or hv % hk:
+            raise ValueError("GDN RecoverSSM replay keys require integral GQA")
+        if replay_keys.dtype != torch.float32 or replay_keys.device != checkpoint.device:
+            raise ValueError("GDN RecoverSSM replay keys must be FP32 on the checkpoint device")
 
 
 def gdn_recoverssm_verify(
@@ -254,6 +292,7 @@ def gdn_recoverssm_verify(
     spec_query_len: int,
     pending_lens: torch.Tensor | None = None,
     replay_capacity: int | None = None,
+    replay_keys: torch.Tensor | None = None,
     scale: float | None = None,
     softplus_beta: float = 1.0,
     softplus_threshold: float = 20.0,
@@ -287,7 +326,9 @@ def gdn_recoverssm_verify(
     if softplus_beta <= 0:
         raise ValueError("GDN RecoverSSM softplus_beta must be positive")
     capacity = spec_query_len if replay_capacity is None else replay_capacity
-    validate_gdn_state_replay(checkpoint_state, replay_cache, hv, dv, dk, spec_query_len, capacity)
+    validate_gdn_state_replay(checkpoint_state, replay_cache, hv, dv, dk, spec_query_len, capacity, replay_keys)
+    if replay_keys is not None and replay_keys.shape[1] != hk:
+        raise ValueError("GDN RecoverSSM replay keys must match the input key-head count")
     if pending_lens is not None:
         if checkpoint_state.dtype != torch.float32:
             raise ValueError("Deferred GDN RecoverSSM requires FP32 checkpoints")
@@ -348,6 +389,7 @@ def gdn_recoverssm_verify(
             v_ptr=v,
             state_ptr=checkpoint_state,
             replay_ptr=replay_cache,
+            replay_keys_ptr=replay_keys,
             pending_lens_ptr=pending_lens,
             query_start_loc_ptr=query_start_loc,
             state_indices_ptr=state_indices,
@@ -369,6 +411,7 @@ def gdn_recoverssm_verify(
             stride_v_head=v.stride(2),
             state_strides=checkpoint_state.stride(),
             replay_strides=replay_cache.stride(),
+            replay_key_strides=replay_keys.stride() if replay_keys is not None else (0, 0, 0, 0),
             stride_out_token=out.stride(1),
             stride_out_head=out.stride(2),
             stride_query_start_loc=query_start_loc.stride(0),
@@ -384,6 +427,7 @@ def gdn_recoverssm_verify(
             SPEC_QUERY_LEN=spec_query_len,
             REPLAY_CAPACITY=capacity,
             HAS_PENDING=pending_lens is not None,
+            SPLIT_KEYS=replay_keys is not None,
             USE_QK_L2NORM=use_qk_l2norm_in_kernel,
             num_warps=4,
             enable_fp_fusion=False,

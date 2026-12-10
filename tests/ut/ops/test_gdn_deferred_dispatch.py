@@ -24,7 +24,7 @@ def test_deferred_dispatch_restores_only_non_spec_rows_and_preserves_page_views(
     spec, has_initial_state, prefill_backend
 ):
     layer = _make_layer()
-    layout = GDNReplayLayout(1, 7, 2, 2)
+    layout = GDNReplayLayout(1, 7, 2, 2, 1)
     layer.use_gdn_recoverssm = True
     layer._gdn_replay_layout = layout
     layer.num_spec = 7
@@ -32,7 +32,7 @@ def test_deferred_dispatch_restores_only_non_spec_rows_and_preserves_page_views(
     layer._exports_checkpoints = prefill_backend == "checkpoint"
     raw_records = torch.zeros(3, layout.storage_elements + 16)[:, : layout.storage_elements]
     layer.kv_cache = (torch.zeros(3, 6, 10), torch.zeros(3, 1, 2, 2), raw_records)
-    pending, records = layout.unpack(raw_records)
+    pending, records, keys = layout.unpack(raw_records)
     pending[1] = 2
     pending[2] = 3 if has_initial_state else 999  # recycled, uninitialized header
     prefill_pending = int(pending[2])
@@ -64,6 +64,8 @@ def test_deferred_dispatch_restores_only_non_spec_rows_and_preserves_page_views(
         assert counts.data_ptr() == pending.data_ptr()
         assert kwargs["spec_query_len"] == 8
         assert kwargs["replay_capacity"] == 14
+        assert kwargs["replay_keys"].data_ptr() == keys.data_ptr()
+        assert kwargs["replay_keys"].stride() == keys.stride()
         assert "has_initial_state" not in kwargs, "prefill must fuse recovery into its gather"
         torch.testing.assert_close(indices, torch.tensor([1], dtype=torch.int32))
         events.append("restore_decode")
@@ -76,6 +78,8 @@ def test_deferred_dispatch_restores_only_non_spec_rows_and_preserves_page_views(
         assert initial is metadata.prefill_has_initial_state
         assert kwargs["replay_state"].data_ptr() == records.data_ptr()
         assert kwargs["replay_state"].stride() == records.stride()
+        assert kwargs["replay_keys"].data_ptr() == keys.data_ptr()
+        assert kwargs["replay_keys"].stride() == keys.stride()
         assert kwargs["pending_lens"].data_ptr() == pending.data_ptr()
         assert kwargs["spec_query_len"] == 8
         assert kwargs["replay_capacity"] == 14
@@ -94,6 +98,8 @@ def test_deferred_dispatch_restores_only_non_spec_rows_and_preserves_page_views(
 
     def verify(*args, **kwargs):
         assert kwargs["replay_cache"].data_ptr() == records.data_ptr()
+        assert kwargs["replay_keys"].data_ptr() == keys.data_ptr()
+        assert kwargs["replay_keys"].stride() == keys.stride()
         assert kwargs["pending_lens"].data_ptr() == pending.data_ptr()
         assert kwargs["replay_capacity"] == 14
         assert kwargs["spec_query_len"] == 8

@@ -154,6 +154,8 @@ def _make_defer_state(kv_cache_config):
     state._mamba_src_col_gpu = torch.full((4,), -1, dtype=torch.int32)
     state._mamba_src_off_gpu = torch.zeros(4, dtype=torch.int32)
     state._mamba_ctx = None
+    state._gdn_replay_precopy = None
+    state.vllm_config = SimpleNamespace(speculative_config=None, cache_config=SimpleNamespace(use_replayssm=False))
     state.num_accepted_tokens_gpu = torch.ones(4, dtype=torch.int32)
     state._layerwise_mamba_copy = None
     state._layer_state_ranges = None
@@ -271,7 +273,7 @@ def test_ensure_align_ctx_lazily_recreates_mamba_ctx():
     state._mamba_state_copy_funcs = None
     state.max_num_reqs = 4
     state.device = torch.device("cpu")
-    state.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    state.vllm_config.compilation_config = SimpleNamespace(static_forward_context={})
     copy_funcs = {"mamba": [MagicMock()]}
     state.model = SimpleNamespace(get_mamba_state_copy_funcs=MagicMock(return_value=copy_funcs))
 

@@ -14,7 +14,7 @@ from vllm_ascend.models.qwen_gdn_recoverssm import gdn_replay_layout_from_config
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_commit import gdn_recoverssm_commit
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import validate_gdn_state_replay
 from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state
-from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan
+from vllm_ascend.ops.triton.mamba.prepare_commit_plan import RECOVERSSM_FLUSH_REQUEST_GROUP_SIZE, prepare_commit_plan
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 GDN_PAGE_COUNT = 3  # conv, checkpoint, packed FP32 replay
@@ -42,6 +42,7 @@ class GDNRecoverSSMLayerCache:
     num_key_heads: int
     replay_layout: GDNReplayLayout | None = None
     pending_lens: torch.Tensor | None = None
+    replay_keys: torch.Tensor | None = None
 
     @classmethod
     def from_layer(cls, layer: Any) -> "GDNRecoverSSMLayerCache":
@@ -53,8 +54,9 @@ class GDNRecoverSSMLayerCache:
         if replay_layout is None and config is not None and use_gdn_deferred_flush(config):
             replay_layout = gdn_replay_layout_from_config(config)
         pending_lens = None
+        replay_keys = None
         if replay_layout is not None:
-            pending_lens, replay = replay_layout.unpack(replay)
+            pending_lens, replay, replay_keys = replay_layout.unpack(replay)
         if not is_conv_state_dim_first():
             conv = conv.transpose(-1, -2)
         return cls(
@@ -72,12 +74,14 @@ class GDNRecoverSSMLayerCache:
             num_key_heads=layer.num_k_heads // layer.tp_size,
             replay_layout=replay_layout,
             pending_lens=pending_lens,
+            replay_keys=replay_keys,
         )
 
-    def state_pages(self) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.checkpoint, self.replay
+    def state_pages(self) -> tuple[torch.Tensor, ...]:
+        pages = (self.checkpoint, self.replay)
+        return (*pages, self.replay_keys) if self.replay_keys is not None else pages
 
-    def all_pages(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def all_pages(self) -> tuple[torch.Tensor, ...]:
         return self.conv, *self.state_pages()
 
 
@@ -87,13 +91,7 @@ def _create_state_commit_cache_address_stride_table(
     """Create the cache-kind-major address/stride table consumed by the kernel."""
     return (
         torch.tensor(
-            [
-                [
-                    [cache.checkpoint_base_addr, cache.checkpoint_block_stride],
-                    [cache.replay_base_addr, cache.replay_block_stride],
-                ]
-                for cache in layer_caches
-            ],
+            [[[tensor.data_ptr(), tensor.stride(0)] for tensor in cache.state_pages()] for cache in layer_caches],
             dtype=torch.int64,
             device=layer_caches[0].checkpoint.device,
         )
@@ -155,6 +153,8 @@ class GDNRecoverSSMCommitPlan:
     flush_lens: torch.Tensor | None = None
     next_pending_lens: torch.Tensor | None = None
     state_boundary_recovery_lens: torch.Tensor | None = None
+    flush_request_indices: torch.Tensor | None = None
+    flush_request_counts: torch.Tensor | None = None
 
     @classmethod
     def allocate(
@@ -183,7 +183,9 @@ class GDNRecoverSSMCommitPlan:
         #                                      └───────────┴───────────┴───────────┴───────────┘
         # Deferred SSM recovery needs cumulative flush/boundary lengths and
         # the next pending count. Convolution still uses this round's lengths.
-        storage = torch.empty((9 if defer_flush else 6, max_num_reqs), dtype=torch.int32, device=device)
+        # The last two rows hold per-group compact flush IDs and counts. Only
+        # ceil(batch / group_size) count elements are consumed each step.
+        storage = torch.empty((11 if defer_flush else 6, max_num_reqs), dtype=torch.int32, device=device)
         return cls(
             commit_lens=storage[0],
             state_commit_lens=storage[1],
@@ -194,6 +196,8 @@ class GDNRecoverSSMCommitPlan:
             flush_lens=storage[6] if defer_flush else None,
             next_pending_lens=storage[7] if defer_flush else None,
             state_boundary_recovery_lens=storage[8] if defer_flush else None,
+            flush_request_indices=storage[9] if defer_flush else None,
+            flush_request_counts=storage[10] if defer_flush else None,
         )
 
     @property
@@ -218,6 +222,8 @@ def _validate_layer_caches(
                 raise ValueError("Deferred GDN replay layout must match the speculative window")
             if cache.checkpoint.dtype != torch.float32:
                 raise ValueError("Deferred GDN replay requires FP32 checkpoints")
+            if layout.num_key_heads != cache.num_key_heads:
+                raise ValueError("Deferred GDN replay layout must match the layer's key heads")
         validate_gdn_state_replay(
             cache.checkpoint,
             cache.replay,
@@ -226,6 +232,7 @@ def _validate_layer_caches(
             key_dim,
             spec_query_len,
             replay_capacity=layout.capacity if layout is not None else None,
+            replay_keys=cache.replay_keys,
         )
         if cache.num_key_heads != reference.num_key_heads:
             raise ValueError("GDN RecoverSSM layers must share key head geometry")
@@ -252,7 +259,7 @@ def _validate_layer_caches(
         ):
             raise ValueError("GDN RecoverSSM layers must share shapes, dtypes and device")
         for name, tensor, reference_tensor in zip(
-            ("checkpoint", "replay"),
+            ("checkpoint", "replay", "replay_keys"),
             current.state_pages(),
             reference.state_pages(),
         ):
@@ -281,7 +288,8 @@ class GDNRecoverSSMCommitContext:
     #   [3, i] = conv.stride(2), the token/history stride in elements.
     # The compact-conv kernel indexes each row with its device-side layer id.
     _conv_cache_address_stride_table: torch.Tensor = field(repr=False)
-    # Device-side int64 table [2, 2, num_layers]: checkpoint/replay,
+    # Device-side int64 table [cache kinds, 2, num_layers]: checkpoint/replay
+    # and, in deferred mode, keys stored once per key head;
     # base address/block stride in elements, layer index.
     _state_commit_cache_address_stride_table: torch.Tensor = field(repr=False)
     # [2, num_layers] of (pending_len base address, page stride), allocated
@@ -338,7 +346,19 @@ class GDNRecoverSSMCommitContext:
             plan.state_boundary_recovery_lens if layout is not None else plan.boundary_recovery_lens,
             spec_query_len=self.spec_query_len,
             align_mode=align_mode,
-            **({"replay_capacity": layout.capacity} if layout is not None else {}),
+            **(
+                {
+                    "replay_capacity": layout.capacity,
+                    "replay_keys": reference.replay_keys,
+                    "flush_request_indices": plan.flush_request_indices[: state_indices.numel()],
+                    "flush_request_counts": plan.flush_request_counts[
+                        : (state_indices.numel() + RECOVERSSM_FLUSH_REQUEST_GROUP_SIZE - 1)
+                        // RECOVERSSM_FLUSH_REQUEST_GROUP_SIZE
+                    ],
+                }
+                if layout is not None
+                else {}
+            ),
         )
 
     def commit(
@@ -414,6 +434,8 @@ class GDNRecoverSSMCommitContext:
                     "next_pending_lens": plan.next_pending_lens,
                     "state_boundary_recovery_lens": plan.state_boundary_recovery_lens,
                     "flush_threshold": layout.flush_threshold,
+                    "flush_request_indices": plan.flush_request_indices,
+                    "flush_request_counts": plan.flush_request_counts,
                 }
                 if layout is not None
                 else {}

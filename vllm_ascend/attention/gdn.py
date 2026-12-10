@@ -598,9 +598,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         ssm_state = self_kv_cache[1]
         replay_state = self_kv_cache[2] if getattr(self, "use_gdn_recoverssm", False) else None
         pending_lens = None
+        replay_keys = None
         replay_layout = getattr(self, "_gdn_replay_layout", None)
         if replay_layout is not None:
-            pending_lens, replay_state = replay_layout.unpack(replay_state)
+            pending_lens, replay_state, replay_keys = replay_layout.unpack(replay_state)
         num_actual_tokens = attn_metadata.num_actual_tokens
 
         mixed_qkv = mixed_qkv[:num_actual_tokens]
@@ -855,7 +856,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 assert a_spec is not None
                 assert b_spec is not None
                 replay_kwargs = (
-                    {"pending_lens": pending_lens, "replay_capacity": replay_layout.capacity}
+                    {
+                        "pending_lens": pending_lens,
+                        "replay_capacity": replay_layout.capacity,
+                        "replay_keys": replay_keys,
+                    }
                     if replay_layout is not None
                     else {}
                 )
@@ -927,6 +932,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 _flatten_recurrent_state_indices(non_spec_state_indices_tensor, num_decode_tokens),
                 spec_query_len=self.num_spec + 1,
                 replay_capacity=replay_layout.capacity,
+                replay_keys=replay_keys,
             )
 
         # 2.2: Process non-spec-decode part in mixed non-spec batches
@@ -981,6 +987,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 gather_prefill_state = gather_gdn_pending_state
                 gather_prefill_kwargs = {
                     "replay_state": replay_state,
+                    "replay_keys": replay_keys,
                     "pending_lens": pending_lens,
                     "spec_query_len": self.num_spec + 1,
                     "replay_capacity": replay_layout.capacity,
